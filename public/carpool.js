@@ -2,6 +2,7 @@
 const API_BASE = '/api/carpool';
 const POLL_MS = 15000;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const MAX_ADVANCE_DAYS = 90;
 const CP_KEYS = ['cp_token', 'cp_usn', 'cp_email', 'cp_name', 'cp_photo', 'cp_req_id', 'cp_req_time'];
 
 // State
@@ -255,7 +256,7 @@ function showForm(mode = 'create') {
         ? state.myRequest.flight?.date || isoToIstInput(state.myRequest.time).slice(0, 10)
         : istInputNow().slice(0, 10);
     inputs.flightDate.min = istInputNow().slice(0, 10);
-    inputs.flightDate.max = isoToIstInput(Date.now() + 30 * 86400000).slice(0, 10);
+    inputs.flightDate.max = isoToIstInput(Date.now() + MAX_ADVANCE_DAYS * 86400000).slice(0, 10);
     cityInput.value = '';
     document.getElementById('city-results').innerHTML = '';
     // Both directions are now timed from a flight, so default to it either way.
@@ -657,7 +658,7 @@ async function searchCityFlights() {
     const revision = flightRevision;
     if (!city || !state.flightMode) return;
     if (!inputs.flightDate.value || !inputs.flightDate.checkValidity()) {
-        setStatus(flightStatus, 'Pick a valid date within the next 30 days', 'error');
+        setStatus(flightStatus, `Pick a valid date within the next ${MAX_ADVANCE_DAYS} days`, 'error');
         return;
     }
 
@@ -712,7 +713,7 @@ document.getElementById('flight-find-btn').addEventListener('click', () => {
         return;
     }
     if (!inputs.flightDate.value || !inputs.flightDate.checkValidity()) {
-        setStatus(flightStatus, 'Pick a valid date within the next 30 days', 'error');
+        setStatus(flightStatus, `Pick a valid date within the next ${MAX_ADVANCE_DAYS} days`, 'error');
         inputs.flightDate.focus();
         return;
     }

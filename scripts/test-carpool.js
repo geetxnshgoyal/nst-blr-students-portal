@@ -160,6 +160,21 @@ if (process.argv.includes('--fixture')) {
         assert.equal(cancelled.data.locked, true);
     });
 
+    test('booking accepts trips 90 days ahead and rejects trips beyond the limit', async () => {
+        const time = new Date(Date.now() + 90 * 86400000 - 60000).toISOString();
+        const accepted = await api('/requests', { direction: 'airport', time });
+        assert.equal(accepted.status, 200);
+        assert.equal(accepted.data.request.time, time);
+        const rejected = await api('/requests', {
+            direction: 'airport', time: new Date(Date.now() + 91 * 86400000).toISOString()
+        });
+        assert.equal(rejected.status, 400);
+        assert.equal(rejected.data.error, 'Pick a time within the next 90 days');
+        const overview = await api('/overview');
+        assert.equal(overview.data.myRequests.length, 1);
+        assert.equal(overview.data.myRequest.id, accepted.data.requestId);
+    });
+
     test('outbound and return trips coexist; edits and cancellations affect only the selected trip', async () => {
         const outboundTime = new Date(Date.now() + 12 * 86400000).toISOString();
         const returnTime = new Date(Date.now() + 28 * 86400000).toISOString();
