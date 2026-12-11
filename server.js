@@ -54,10 +54,10 @@ const {
 const {
     SCHEDULE_COLLECTION,
     recordBoard,
-    scheduleLookup,
     pruneSchedule
 } = require('./scripts/flight-schedule');
 const { getTravelEstimator } = require('./scripts/travel-time');
+const { createFlightSearch } = require('./scripts/flight-search');
 const bcrypt = require('bcryptjs');
 const {
     FIRST_YEAR_COLLECTION,
@@ -262,17 +262,8 @@ const flightScheduleStore = {
  * fall back to the schedule the nightly snapshot has been building. What comes
  * back is flagged estimated:true so the UI can say so out loud.
  */
-async function lookupFlight(number, date, direction = 'Arrival') {
-    const live = await flightProvider.lookup(number, date, direction);
-    if (live) return live;
-    try {
-        return await scheduleLookup(flightScheduleStore, number, date, direction);
-    } catch (err) {
-        // A schedule miss must never turn a working lookup into a 503.
-        console.error('Schedule fallback failed:', err);
-        return null;
-    }
-}
+const flightSearch = createFlightSearch(flightProvider, flightScheduleStore);
+const lookupFlight = flightSearch.lookup;
 
 // A journey stays on the board until shortly after its travel time, so a flight
 // booked days ahead does not disappear while the student waits for it.
@@ -409,6 +400,7 @@ function serializeFlight(flight) {
     const arrival = flight.actualArrival ?? flight.estimatedArrival ?? flight.scheduledArrival;
     return {
         number: flight.number,
+        date: flight.date || null,
         airline: flight.airline || null,
         status: flight.status || 'unknown',
         from: flight.origin?.name || flight.origin?.code || null,
@@ -416,6 +408,8 @@ function serializeFlight(flight) {
         // Often absent. The UI shows it when present and never depends on it.
         belt: flight.belt || null,
         direction: flight.direction || 'arrival',
+        estimated: Boolean(flight.estimated),
+        source: flight.source || null,
         to: flight.destination?.name || flight.destination?.code || null,
         scheduledArrival: Number.isFinite(flight.scheduledArrival)
             ? new Date(flight.scheduledArrival).toISOString() : null,
@@ -472,10 +466,10 @@ function buildMatches(requests) {
     return matches;
 }
 
-// One notification per pair of students, not per request, so editing a trip
-// doesn't re-announce a match the two of them already heard about.
-function matchPairKey(usnA, usnB) {
-    return [String(usnA), String(usnB)].sort().join('_');
+// Trip IDs survive edits. Separate outbound and return matches each get an
+// introduction, while an edit of either trip does not duplicate its email.
+function matchPairKey(requestA, requestB) {
+    return [String(requestA), String(requestB)].sort().join('_');
 }
 
 // Returns true only for the caller that wins the claim. Used to guarantee any
@@ -696,7 +690,7 @@ async function notifyNewMatches(usn, requests) {
         const [a, b] = match.users;
         let claimed = false;
         try {
-            claimed = await claimMatchNotification(`alert_${matchPairKey(a.usn, b.usn)}`, [a.usn, b.usn]);
+            claimed = await claimMatchNotification(`alert_${matchPairKey(a.id, b.id)}`, [a.usn, b.usn]);
         } catch (err) {
             console.error('Carpool match notify claim failed:', err);
             continue;
@@ -1438,7 +1432,7 @@ app.get('/api/carpool/flights/search', apiLimiter, requireCarpoolSession, async 
     }
 
     try {
-        const flights = await flightProvider.searchArrivals(from, date);
+        const flights = await flightSearch.search(from, date, 'Arrival');
         res.json({ success: true, flights, provider: flightProvider.name });
     } catch (err) {
         console.error('Flight search failed:', err);
@@ -1474,7 +1468,7 @@ app.get('/api/carpool/flights/departures', apiLimiter, requireCarpoolSession, as
     }
 
     try {
-        const flights = await flightProvider.searchDepartures(to, date);
+        const flights = await flightSearch.search(to, date, 'Departure');
         res.json({ success: true, flights, provider: flightProvider.name });
     } catch (err) {
         console.error('Departure search failed:', err);
@@ -1487,6 +1481,7 @@ app.get('/api/carpool/flights/departures', apiLimiter, requireCarpoolSession, as
 app.get('/api/carpool/flights', apiLimiter, requireCarpoolSession, async (req, res) => {
     const number = String(req.query.number || '').trim();
     const date = String(req.query.date || '').trim();
+    const direction = String(req.query.direction || 'Arrival').trim();
 
     if (!isValidFlightNumber(number)) {
         return res.status(400).json({ error: 'Enter a flight number like 6E 2134' });
@@ -1494,9 +1489,12 @@ app.get('/api/carpool/flights', apiLimiter, requireCarpoolSession, async (req, r
     if (!isValidFlightDate(date)) {
         return res.status(400).json({ error: 'Pick a valid date' });
     }
+    if (!['Arrival', 'Departure'].includes(direction)) {
+        return res.status(400).json({ error: 'Pick a valid flight direction' });
+    }
 
     try {
-        const flight = await lookupFlight(number, date);
+        const flight = await lookupFlight(number, date, direction);
         if (!flight) {
             return res.status(404).json({ error: "We couldn't find that flight. Enter your time manually instead." });
         }
@@ -1515,14 +1513,23 @@ app.get('/api/carpool/flights', apiLimiter, requireCarpoolSession, async (req, r
 app.post('/api/carpool/requests', apiLimiter, requireCarpoolSession, async (req, res) => {
     try {
         const { direction, flightCode, time, waitMinutes, flightNumber, flightDate,
-            bufferMinutes, reachMinutes, travelMinutes } = req.body || {};
+            bufferMinutes, reachMinutes, travelMinutes, requestId } = req.body || {};
         if (!CARPOOL_DIRECTIONS.has(direction)) {
             return res.status(400).json({ error: 'Pick where you are heading' });
         }
+        let previous = null;
+        if (requestId !== undefined) {
+            if (typeof requestId !== 'string' || !/^[a-f0-9]{48}$/.test(requestId)) {
+                return res.status(400).json({ error: 'Invalid trip' });
+            }
+            previous = await carpoolGet(CARPOOL_COLLECTIONS.requests, requestId);
+            if (!previous || previous.usn !== req.carpoolUser.usn) {
+                return res.status(404).json({ error: 'Trip not found' });
+            }
+        }
 
-        // A trip is timed one of two ways: from a flight the student picked, or
-        // from a time they typed. The flight path only makes sense inbound; a
-        // departure is about when you leave the hostel, not when you take off.
+        // Arrivals add the terminal buffer; departures work back from take-off.
+        // Students can also supply their own ready/pickup time directly.
         let flight = null;
         let buffer = normalizeBufferMinutes(bufferMinutes);
         let travelTime = null;
@@ -1582,15 +1589,9 @@ app.post('/api/carpool/requests', apiLimiter, requireCarpoolSession, async (req,
             return res.status(400).json({ error: 'Pick a time within the next 30 days' });
         }
 
-        // One live journey per student, so replace any earlier one.
-        const existing = await carpoolList(CARPOOL_COLLECTIONS.requests);
-        await Promise.all(
-            existing
-                .filter(row => row.usn === req.carpoolUser.usn)
-                .map(row => carpoolDelete(CARPOOL_COLLECTIONS.requests, row.id))
-        );
-
-        const id = makeToken();
+        // Adding a return trip preserves the outbound journey. Editing targets
+        // one owned ID and keeps it stable for matches and notifications.
+        const id = requestId || makeToken();
         const request = {
             usn: req.carpoolUser.usn,
             email: req.carpoolUser.email,
@@ -1607,7 +1608,7 @@ app.post('/api/carpool/requests', apiLimiter, requireCarpoolSession, async (req,
             reachMinutes: reach,
             travelMinutes: travel,
             flight: flight || null,
-            createdAt: now
+            createdAt: previous?.createdAt || now
         };
         await carpoolSet(CARPOOL_COLLECTIONS.requests, id, request);
         invalidateCarpoolCache();
@@ -1639,27 +1640,33 @@ app.get('/api/carpool/overview', apiLimiter, requireCarpoolSession, async (req, 
     try {
         const viewerUsn = req.carpoolUser.usn;
         const requests = await listActiveCarpoolRequests();
-        const mine = requests.find(row => row.usn === viewerUsn) || null;
+        const myRequests = requests.filter(row => row.usn === viewerUsn);
+        const selectedId = String(req.query.requestId || '');
+        const mine = myRequests.find(row => row.id === selectedId) || myRequests[0] || null;
+        const activeStudents = new Set(requests.map(row => row.usn)).size;
 
         if (!mine) {
             return res.json({
                 locked: true,
                 message: 'Join a journey to see who else is travelling.',
                 myRequest: null,
+                myRequests: [],
                 requests: [],
                 matches: [],
                 activeRequests: requests.length,
+                activeStudents,
                 matchCount: 0
             });
         }
 
         const matches = buildMatches(requests).filter(match =>
-            match.users.some(user => user.usn === viewerUsn)
+            match.users.some(user => user.id === mine.id)
         );
 
         res.json({
             locked: false,
             myRequest: serializeRequest(mine, viewerUsn),
+            myRequests: myRequests.map(row => serializeRequest(row, viewerUsn)),
             requests: requests.map(row => serializeRequest(row, viewerUsn)),
             matches: matches.map(match => {
                 const other = match.users.find(user => user.usn !== viewerUsn);
@@ -1679,6 +1686,7 @@ app.get('/api/carpool/overview', apiLimiter, requireCarpoolSession, async (req, 
                 };
             }),
             activeRequests: requests.length,
+            activeStudents,
             matchCount: matches.length
         });
         purgeExpiredCarpoolData();
@@ -1691,7 +1699,13 @@ app.get('/api/carpool/overview', apiLimiter, requireCarpoolSession, async (req, 
 app.post('/api/carpool/cancel', apiLimiter, requireCarpoolSession, async (req, res) => {
     try {
         const rows = await carpoolList(CARPOOL_COLLECTIONS.requests);
-        const mine = rows.filter(row => row.usn === req.carpoolUser.usn);
+        const requestId = req.body?.requestId;
+        const owned = rows.filter(row => row.usn === req.carpoolUser.usn);
+        if (!requestId && owned.length > 1) {
+            return res.status(400).json({ error: 'Choose the trip you want to cancel' });
+        }
+        const mine = requestId ? owned.filter(row => row.id === requestId) : owned;
+        if (requestId && !mine.length) return res.status(404).json({ error: 'Trip not found' });
         await Promise.all(mine.map(row => carpoolDelete(CARPOOL_COLLECTIONS.requests, row.id)));
         invalidateCarpoolCache();
         res.json({ success: true, removed: mine.length });

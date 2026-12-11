@@ -1,0 +1,120 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { createFlightSearch } = require('./flight-search');
+const { stubProvider, aeroDataBoxProvider, isValidFlightDate } = require('./flight-provider');
+const { recordBoard, scheduleLookup } = require('./flight-schedule');
+
+const now = Date.parse('2026-12-11T10:00:00+05:30');
+function memoryStore() {
+    const rows = new Map();
+    return {
+        get: async id => rows.get(id) || null,
+        set: async (id, value) => rows.set(id, value),
+        list: async () => [...rows.values()]
+    };
+}
+
+function liveProvider() {
+    const stub = stubProvider();
+    return {
+        name: 'skyscanner',
+        lookup: async () => null,
+        searchArrivals: async () => [],
+        searchDepartures: async () => [],
+        listBoard: async (date, direction) => direction === 'Departure'
+            ? stub.searchDepartures('DEL', date)
+            : stub.searchArrivals('DEL', date)
+    };
+}
+
+test('future city searches learn real board observations and label estimates in both directions', async () => {
+    const search = createFlightSearch(liveProvider(), memoryStore(), { now: () => now });
+    for (const direction of ['Arrival', 'Departure']) {
+        const results = await search.search('DEL', '2027-01-08', direction);
+        assert.ok(results.length > 0);
+        assert.ok(results.every(flight => flight.estimated && flight.source === 'schedule'));
+        const lookedUp = await search.lookup(results[0].number, '2027-01-08', direction);
+        assert.equal(lookedUp.number, results[0].number);
+        assert.equal(lookedUp.direction, direction.toLowerCase());
+        assert.equal(lookedUp.date, '2027-01-08');
+    }
+});
+
+test('fresh observations remain usable for trips more than 21 days ahead', async () => {
+    const store = memoryStore();
+    const flight = await stubProvider().lookup('6E505', '2026-12-11');
+    await recordBoard(store, [flight], { now });
+    const estimated = await scheduleLookup(store, '6E505', '2027-01-08', 'Arrival', { now });
+    assert.ok(estimated);
+    assert.equal(estimated.date, '2027-01-08');
+    assert.equal(estimated.estimated, true);
+});
+
+test('stale observations are rejected even for a nearby flight date', async () => {
+    const store = memoryStore();
+    const flight = await stubProvider().lookup('6E505', '2026-11-01');
+    await recordBoard(store, [flight], { now: now - 40 * 86400000 });
+    assert.equal(await scheduleLookup(store, '6E505', '2026-12-12', 'Arrival', { now }), null);
+});
+
+test('near-term cancelled or missing flights are not replaced with timetable guesses', async () => {
+    const provider = liveProvider();
+    provider.listBoard = async () => { throw new Error('must not use timetable'); };
+    const search = createFlightSearch(provider, memoryStore(), { now: () => now });
+    assert.deepEqual(await search.search('DEL', '2026-12-12'), []);
+    assert.equal(await search.lookup('6E505', '2026-12-12'), null);
+});
+
+test('future lookups can use stored observations during an upstream outage', async () => {
+    const store = memoryStore();
+    await recordBoard(store, await stubProvider().searchArrivals('DEL', '2026-12-11'), { now });
+    const provider = liveProvider();
+    provider.lookup = provider.listBoard = async () => { throw new Error('offline'); };
+    const search = createFlightSearch(provider, store, { now: () => now });
+    assert.equal((await search.lookup('6e 505', '2026-12-23')).estimated, true);
+    assert.ok((await search.search('DEL', '2026-12-23')).length > 0);
+});
+
+test('concurrent future searches share one board load and unknown cities get no invented flights', async () => {
+    const provider = liveProvider();
+    const listBoard = provider.listBoard;
+    let calls = 0;
+    provider.listBoard = async (...args) => { calls += 1; return listBoard(...args); };
+    const search = createFlightSearch(provider, memoryStore(), { now: () => now });
+    await Promise.all([search.search('DEL', '2026-12-23'), search.search('DEL', '2027-01-08')]);
+    assert.equal(calls, 1);
+    assert.deepEqual(await search.search('JAI', '2026-12-23'), []);
+});
+
+test('flight dates reject impossible calendar dates', () => {
+    assert.equal(isValidFlightDate('2026-02-31'), false);
+    assert.equal(isValidFlightDate('2026-12-23'), true);
+    assert.equal(isValidFlightDate('2027-01-08'), true);
+});
+
+test('AeroDataBox supports departure search and selects the BLR departure leg on lookup', async () => {
+    const outbound = {
+        number: '6E 505', airline: { name: 'IndiGo' }, status: 'Expected',
+        departure: { airport: { iata: 'BLR' }, scheduledTime: { utc: '2026-12-23T07:00:00Z' }, terminal: '2' },
+        arrival: { airport: { iata: 'DEL' }, scheduledTime: { utc: '2026-12-23T10:00:00Z' }, terminal: '1' }
+    };
+    const unrelated = {
+        ...outbound, departure: { ...outbound.departure, airport: { iata: 'BOM' } }
+    };
+    const calls = [];
+    const provider = aeroDataBoxProvider('test-key', { minGapMs: 0, fetchImpl: async url => {
+        calls.push(url);
+        const data = url.includes('/flights/number/') ? [unrelated, outbound]
+            : { departures: url.includes('T00:00') ? [outbound] : [] };
+        return { ok: true, status: 200, json: async () => data };
+    } });
+    const flights = await provider.searchDepartures('DEL', '2026-12-23');
+    assert.equal(flights.length, 1);
+    assert.equal(flights[0].origin.code, 'BLR');
+    assert.equal(flights[0].terminal, '2');
+    assert.ok(calls.every(url => url.includes('direction=Departure')));
+    const flight = await provider.lookup('6E505', '2026-12-23', 'Departure');
+    assert.equal(flight.origin.code, 'BLR');
+    assert.ok(Number.isFinite(flight.scheduledDeparture));
+    assert.equal(flight.terminal, '2');
+});

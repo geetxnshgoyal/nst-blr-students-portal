@@ -860,6 +860,29 @@ input[type='datetime-local']::-webkit-calendar-picker-indicator:hover {
 }
 
 /* ============================ The rail (signature) ============================ */
+.my-trips {
+    margin-bottom: 24px;
+    padding: 20px;
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-xl);
+    background: var(--surface);
+}
+
+.my-trips .field {
+    margin-bottom: 0;
+}
+
+.my-trips select {
+    inline-size: 100%;
+    min-inline-size: 0;
+    text-overflow: ellipsis;
+}
+
+.my-trips .section-head {
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
 .rail-card {
     background: var(--surface);
     border: 1px solid var(--line-soft);

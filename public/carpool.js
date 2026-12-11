@@ -15,6 +15,11 @@ let state = {
     flight: null,
     flightMode: false,
     myRequest: null,
+    myRequests: [],
+    selectedRequestId: null,
+    editingRequestId: null,
+    addingTrip: false,
+    mutatingTrip: false,
     screen: 'auth',
     pollTimer: null,
     resendTimer: null,
@@ -23,6 +28,8 @@ let state = {
 
 let lastMatchesSignature = null;
 let lastBoardSignature = null;
+let lastTripsSignature = null;
+let overviewRevision = 0;
 
 // DOM Elements
 const views = {
@@ -185,6 +192,12 @@ function handleSessionExpiry() {
     clearCarpoolStorage();
     state.token = null;
     state.myRequest = null;
+    state.myRequests = [];
+    state.selectedRequestId = null;
+    state.editingRequestId = null;
+    state.addingTrip = false;
+    overviewRevision += 1;
+    clearFlight();
     showAuth();
     setStatus(status.login, 'Your session expired. Please verify again.', 'error');
 }
@@ -208,15 +221,19 @@ function showDashboard() {
 }
 
 function showSelector() {
+    const entering = state.screen !== 'selector';
     state.screen = 'selector';
     sections.home.classList.remove('hidden');
     sections.form.classList.add('hidden');
     sections.board.classList.add('hidden');
+    document.getElementById('back-to-trips-btn').classList.toggle('hidden', !state.myRequests.length);
+    if (entering) window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
 function showForm(mode = 'create') {
     state.screen = 'form';
     state.formMode = mode;
+    state.editingRequestId = mode === 'edit' ? state.myRequest?.id : null;
     sections.home.classList.add('hidden');
     sections.form.classList.remove('hidden');
     sections.board.classList.add('hidden');
@@ -226,15 +243,19 @@ function showForm(mode = 'create') {
 
     document.getElementById('form-eyebrow').textContent = editing ? 'Change your trip' : 'Step 2 of 2';
     document.getElementById('form-title').textContent = isHostel ? 'Airport → Hostel' : 'Hostel → Airport';
-    document.getElementById('time-label').textContent = isHostel ? 'Landing time at BLR' : 'Pickup time at the hostel';
+    document.getElementById('time-label').textContent = isHostel ? 'Ready to leave BLR airport' : 'Pickup time at the hostel';
     document.getElementById('trip-submit-label').textContent = editing ? 'Save changes' : 'Post my trip';
     setStatus(document.getElementById('trip-status'), '', 'neutral');
     inputs.time.min = istInputNow();
 
     document.getElementById('city-label').textContent = isHostel ? 'Flying from' : 'Flying to';
     document.getElementById('flight-date-label').textContent = isHostel ? 'Date of arrival' : 'Date of departure';
-    inputs.flightNumber.value = '';
-    inputs.flightDate.value = istInputNow().slice(0, 10);
+    inputs.flightNumber.value = editing ? state.myRequest?.flightCode || '' : '';
+    inputs.flightDate.value = editing && state.myRequest
+        ? state.myRequest.flight?.date || isoToIstInput(state.myRequest.time).slice(0, 10)
+        : istInputNow().slice(0, 10);
+    inputs.flightDate.min = istInputNow().slice(0, 10);
+    inputs.flightDate.max = isoToIstInput(Date.now() + 30 * 86400000).slice(0, 10);
     cityInput.value = '';
     document.getElementById('city-results').innerHTML = '';
     // Both directions are now timed from a flight, so default to it either way.
@@ -249,13 +270,16 @@ function showForm(mode = 'create') {
         inputs.flight.value = '';
         inputs.wait.value = '30';
     }
+    window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
 function showBoard() {
+    const entering = sections.board.classList.contains('hidden');
     state.screen = 'board';
     sections.home.classList.add('hidden');
     sections.form.classList.add('hidden');
     sections.board.classList.remove('hidden');
+    if (entering) window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
 function renderProfile() {
@@ -429,10 +453,36 @@ document.querySelectorAll('.trip-card').forEach(card => {
 
 document.getElementById('back-to-selection').addEventListener('click', () => {
     if (state.myRequest) {
+        state.addingTrip = false;
         showBoard();
     } else {
         showSelector();
     }
+});
+
+document.getElementById('add-trip-btn').addEventListener('click', () => {
+    state.addingTrip = true;
+    clearFlight();
+    showSelector();
+    document.querySelector('.trip-card').focus();
+});
+
+document.getElementById('back-to-trips-btn').addEventListener('click', () => {
+    state.addingTrip = false;
+    showBoard();
+});
+
+document.getElementById('my-trip-select').addEventListener('change', async e => {
+    state.selectedRequestId = e.target.value;
+    state.addingTrip = false;
+    state.screen = 'board';
+    const controls = ['edit-request-btn', 'cancel-request-btn'];
+    controls.forEach(id => { document.getElementById(id).disabled = true; });
+    if (!await refreshOverview()) {
+        state.selectedRequestId = state.myRequest?.id || null;
+        e.target.value = state.selectedRequestId || '';
+    }
+    controls.forEach(id => { document.getElementById(id).disabled = false; });
 });
 
 document.getElementById('edit-request-btn').addEventListener('click', () => {
@@ -451,6 +501,7 @@ const backToFlightRow = document.getElementById('back-to-flight-row');
 const cityResults = document.getElementById('city-results');
 const cityInput = document.getElementById('city-input');
 let citiesLoaded = false;
+let flightRevision = 0;
 
 function setFlightMode(on) {
     state.flightMode = on;
@@ -459,11 +510,15 @@ function setFlightMode(on) {
     backToFlightRow.classList.toggle('hidden', on);
     document.getElementById('manual-flight-field').classList.toggle('hidden', on);
     numberBlock.classList.add('hidden');
+    cityResults.innerHTML = '';
     clearFlight();
+    setStatus(document.getElementById('trip-status'), '', 'neutral');
     if (on) loadCities();
 }
 
 function clearFlight() {
+    // Invalidate pending lookups when the date, city, direction or mode changes.
+    flightRevision += 1;
     state.flight = null;
     flightResult.classList.add('hidden');
     flightResult.innerHTML = '';
@@ -488,8 +543,12 @@ async function loadCities() {
 // take-off through the airport cushion and the drive.
 function renderFlight(flight) {
     const inbound = state.direction === 'hostel';
-    const base = inbound ? flight.scheduledArrival : flight.scheduledDeparture;
-    const when = formatTime(base ? new Date(base).toISOString() : null);
+    // Use the same effective time as the server's ready/leave-time calculation.
+    const base = inbound
+        ? flight.actualArrival ?? flight.estimatedArrival ?? flight.scheduledArrival
+        : flight.estimatedDeparture ?? flight.scheduledDeparture;
+    if (!Number.isFinite(base)) throw new Error('That flight has no time yet. Enter your time manually instead.');
+    const when = formatTime(base);
     const route = inbound
         ? `${flight.origin?.name || flight.origin?.code} to Bengaluru`
         : `Bengaluru to ${flight.destination?.name || flight.destination?.code}`;
@@ -532,6 +591,7 @@ function renderFlight(flight) {
         </div>
         <div class="fr-route">${escapeHtml(route)}</div>
         <div class="fr-lands">${inbound ? 'Lands' : 'Departs'} ${escapeHtml(when)}${flight.terminal ? ` &middot; Terminal ${escapeHtml(String(flight.terminal).replace(/^T/i, ''))}` : ''}</div>
+        ${flight.estimated ? '<p class="field-hint">Schedule estimate from recent flights. Confirm the time with your airline.</p>' : ''}
         <div class="fr-buffer">${controls}<p class="fr-ready" id="fr-ready"></p></div>
     `;
     flightResult.classList.remove('hidden');
@@ -572,26 +632,34 @@ async function suggestTraffic(leaveAt) {
 }
 
 async function runLookup(number) {
-    setStatus(flightStatus, 'Looking it up...', 'neutral');
     clearFlight();
+    const revision = flightRevision;
+    setStatus(flightStatus, 'Looking it up...', 'neutral');
     try {
         const data = await api(`/flights?number=${encodeURIComponent(number)}`
             + `&date=${encodeURIComponent(inputs.flightDate.value)}`
             + `&direction=${state.direction === 'hostel' ? 'Arrival' : 'Departure'}`);
-        state.flight = data.flight;
+        if (revision !== flightRevision) return;
         setStatus(flightStatus, '', 'neutral');
         renderFlight(data.flight);
+        state.flight = data.flight;
+        setStatus(document.getElementById('trip-status'), '', 'neutral');
     } catch (err) {
-        if (err.message === 'session-expired') return;
+        if (revision !== flightRevision || err.message === 'session-expired') return;
         setStatus(flightStatus, err.message || 'Lookup failed', 'error');
     }
 }
 
-cityInput.addEventListener('change', async () => {
+async function searchCityFlights() {
     const city = cityInput.value;
     cityResults.innerHTML = '';
     clearFlight();
-    if (!city) return;
+    const revision = flightRevision;
+    if (!city || !state.flightMode) return;
+    if (!inputs.flightDate.value || !inputs.flightDate.checkValidity()) {
+        setStatus(flightStatus, 'Pick a valid date within the next 30 days', 'error');
+        return;
+    }
 
     const inbound = state.direction === 'hostel';
     setStatus(flightStatus, 'Finding flights...', 'neutral');
@@ -600,6 +668,7 @@ cityInput.addEventListener('change', async () => {
             ? `/flights/search?from=${encodeURIComponent(city)}`
             : `/flights/departures?to=${encodeURIComponent(city)}`;
         const data = await api(`${path}&date=${encodeURIComponent(inputs.flightDate.value)}`);
+        if (revision !== flightRevision) return;
         setStatus(flightStatus, '', 'neutral');
         const flights = data.flights || [];
 
@@ -614,7 +683,7 @@ cityInput.addEventListener('change', async () => {
             return `<button type="button" class="city-flight" data-number="${escapeHtml(f.number)}">
                 <span class="cf-left">
                     <span class="cf-number">${escapeHtml(f.number)}</span>
-                    <span class="cf-airline">${escapeHtml(f.airline || '')}</span>
+                    <span class="cf-airline">${escapeHtml(f.airline || '')}${f.estimated ? ' · Schedule estimate' : ''}</span>
                 </span>
                 <span class="cf-time">${timeHtml(new Date(at).toISOString())}</span>
             </button>`;
@@ -624,14 +693,27 @@ cityInput.addEventListener('change', async () => {
             btn.addEventListener('click', () => runLookup(btn.dataset.number));
         });
     } catch (err) {
-        if (err.message !== 'session-expired') setStatus(flightStatus, err.message || 'Search failed', 'error');
+        if (revision === flightRevision && err.message !== 'session-expired') {
+            setStatus(flightStatus, err.message || 'Search failed', 'error');
+        }
     }
+}
+
+cityInput.addEventListener('change', searchCityFlights);
+inputs.flightDate.addEventListener('change', searchCityFlights);
+inputs.flightNumber.addEventListener('input', () => {
+    if (state.flightMode) clearFlight();
 });
 
 document.getElementById('flight-find-btn').addEventListener('click', () => {
     const number = inputs.flightNumber.value.trim();
     if (!number) {
         setStatus(flightStatus, 'Enter your flight number', 'error');
+        return;
+    }
+    if (!inputs.flightDate.value || !inputs.flightDate.checkValidity()) {
+        setStatus(flightStatus, 'Pick a valid date within the next 30 days', 'error');
+        inputs.flightDate.focus();
         return;
     }
     runLookup(number);
@@ -641,14 +723,23 @@ document.getElementById('use-number-btn').addEventListener('click', () => {
     numberBlock.classList.toggle('hidden');
     if (!numberBlock.classList.contains('hidden')) inputs.flightNumber.focus();
 });
-document.getElementById('use-manual-btn').addEventListener('click', () => setFlightMode(false));
+document.getElementById('use-manual-btn').addEventListener('click', () => {
+    setFlightMode(false);
+    inputs.time.focus();
+});
 document.getElementById('use-flight-btn').addEventListener('click', () => setFlightMode(true));
 
 forms.trip.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (state.mutatingTrip) return;
 
     const tripStatus = document.getElementById('trip-status');
     const usingFlight = state.flightMode && state.flight;
+    if (state.flightMode && !usingFlight) {
+        setStatus(tripStatus, 'Choose a flight, or select “Enter time manually”.', 'error');
+        (numberBlock.classList.contains('hidden') ? cityInput : inputs.flightNumber).focus();
+        return;
+    }
 
     let payload;
     if (usingFlight) {
@@ -668,6 +759,7 @@ forms.trip.addEventListener('submit', async (e) => {
         const isoTime = istInputToIso(inputs.time.value);
         if (!isoTime) {
             setStatus(tripStatus, 'Pick a valid date and time', 'error');
+            inputs.time.focus();
             return;
         }
         payload = {
@@ -678,10 +770,14 @@ forms.trip.addEventListener('submit', async (e) => {
         };
     }
 
+    if (state.formMode === 'edit') payload.requestId = state.editingRequestId;
+
     const btn = forms.trip.querySelector('button[type="submit"]');
     const label = document.getElementById('trip-submit-label');
     const original = label.textContent;
     btn.disabled = true;
+    state.mutatingTrip = true;
+    overviewRevision += 1;
     label.textContent = state.formMode === 'edit' ? 'Saving...' : 'Posting...';
     setStatus(tripStatus, '', 'neutral');
 
@@ -692,41 +788,53 @@ forms.trip.addEventListener('submit', async (e) => {
         });
 
         state.myRequest = data.request || null;
+        state.selectedRequestId = state.myRequest?.id || null;
+        state.addingTrip = false;
         lastMatchesSignature = null;
         lastBoardSignature = null;
         if (state.myRequest) {
             renderTripHead(state.myRequest);
             showBoard();
         }
+        state.mutatingTrip = false;
         await refreshOverview();
     } catch (err) {
         if (err.message !== 'session-expired') {
             setStatus(tripStatus, err.message || 'Failed to create request', 'error');
         }
     } finally {
+        state.mutatingTrip = false;
         btn.disabled = false;
         label.textContent = original;
     }
 });
 
 document.getElementById('cancel-request-btn').addEventListener('click', async () => {
+    if (!state.myRequest || state.mutatingTrip) return;
+    const requestId = state.myRequest.id;
     const btn = document.getElementById('cancel-request-btn');
     const original = btn.textContent;
     btn.textContent = 'Cancelling...';
     btn.disabled = true;
+    state.mutatingTrip = true;
+    overviewRevision += 1;
 
     try {
-        await api('/cancel', { method: 'POST' });
+        await api('/cancel', { method: 'POST', body: JSON.stringify({ requestId }) });
         state.myRequest = null;
+        state.myRequests = state.myRequests.filter(trip => trip.id !== requestId);
+        state.selectedRequestId = state.myRequests[0]?.id || null;
+        state.addingTrip = false;
         lastMatchesSignature = null;
         lastBoardSignature = null;
-        showSelector();
+        state.mutatingTrip = false;
         await refreshOverview();
     } catch (err) {
         if (err.message !== 'session-expired') {
             alert(err.message || 'Could not cancel your journey');
         }
     } finally {
+        state.mutatingTrip = false;
         btn.textContent = original;
         btn.disabled = false;
     }
@@ -763,20 +871,32 @@ document.addEventListener('visibilitychange', () => {
 });
 
 async function refreshOverview() {
-    if (!state.token) return;
+    if (!state.token || state.mutatingTrip) return false;
+    const revision = ++overviewRevision;
     try {
-        applyOverview(await api('/overview'));
+        const query = state.selectedRequestId ? `?requestId=${encodeURIComponent(state.selectedRequestId)}` : '';
+        const data = await api(`/overview${query}`);
+        if (revision !== overviewRevision || !state.token) return false;
+        applyOverview(data);
+        setStatus(document.getElementById('board-status'), '', 'neutral');
+        return true;
     } catch (err) {
-        if (err.message !== 'session-expired') console.error('Board refresh failed:', err);
+        if (revision === overviewRevision && err.message !== 'session-expired') {
+            setStatus(document.getElementById('board-status'), 'Could not refresh your trips. Please try again.', 'error');
+        }
+        return false;
     }
 }
 
 function applyOverview(data) {
     state.myRequest = data.myRequest || null;
+    state.myRequests = data.myRequests || (state.myRequest ? [state.myRequest] : []);
+    state.selectedRequestId = state.myRequest?.id || null;
+    renderMyTrips();
 
     const total = data.activeRequests ?? 0;
     setText('public-count', total);
-    setText('pick-count', total);
+    setText('pick-count', data.activeStudents ?? total);
 
     if (state.myRequest) {
         const matches = data.matches || [];
@@ -787,10 +907,26 @@ function applyOverview(data) {
         renderBoard(requests);
         renderMatches(matches);
         // Don't yank the student out of a form they are filling in.
-        if (state.screen !== 'form') showBoard();
+        if (state.screen !== 'form' && !state.addingTrip) showBoard();
     } else {
         if (state.screen !== 'form') showSelector();
     }
+}
+
+function renderMyTrips() {
+    const panel = document.getElementById('my-trips-panel');
+    panel.classList.toggle('hidden', !state.myRequests.length);
+    const select = document.getElementById('my-trip-select');
+    const signature = JSON.stringify(state.myRequests);
+    if (signature !== lastTripsSignature) {
+        select.innerHTML = state.myRequests.map(trip => {
+            const route = trip.direction === 'airport' ? 'Hostel → Airport' : 'Airport → Hostel';
+            const label = `${formatDateLong(trip.time)} · ${formatTime(trip.time)} · ${route}`;
+            return `<option value="${escapeHtml(trip.id)}">${escapeHtml(label)}</option>`;
+        }).join('');
+        lastTripsSignature = signature;
+    }
+    select.value = state.selectedRequestId || '';
 }
 
 function setText(id, value) {
@@ -822,7 +958,8 @@ function renderTripHead(mine) {
     const flight = mine.flightCode
         ? ` &middot; <span class="mono">${escapeHtml(mine.flightCode)}</span>`
         : '';
-    meta.innerHTML = `${escapeHtml(formatDateLong(mine.time))}${flight}`;
+    const estimate = mine.flight?.estimated ? ' &middot; Schedule estimate' : '';
+    meta.innerHTML = `${escapeHtml(formatDateLong(mine.time))}${flight}${estimate}`;
 }
 
 const PLANE_SVG = `<svg viewBox="0 0 24 24" fill="currentColor" width="26" height="26" aria-hidden="true">
@@ -1001,7 +1138,7 @@ function renderMatches(matches) {
     if (!list) return;
 
     const rows = Array.isArray(matches) ? matches : [];
-    const signature = JSON.stringify(rows.map(m => [m.id, m.time, m.name]));
+    const signature = JSON.stringify([state.myRequest, rows]);
     if (signature === lastMatchesSignature) return;
     lastMatchesSignature = signature;
 

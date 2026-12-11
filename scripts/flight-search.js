@@ -1,0 +1,95 @@
+const { recordBoard, scheduleLookup, scheduleId, istParts } = require('./flight-schedule');
+const { normaliseFlightNumber, isDomesticFlight, isSupportedCarrier } = require('./flight-provider');
+
+// The live feed only covers the near present. Beyond that, offer explicitly
+// labelled timetable estimates using observations, never invented fixtures.
+function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 60000 } = {}) {
+    const schedules = new Map();
+    const beyondLiveWindow = date => date > istParts(now() + 86400000).date;
+
+    async function scheduleStore(direction) {
+        const hit = schedules.get(direction);
+        if (hit && now() - hit.at < cacheMs) return hit.promise;
+        const promise = (async () => {
+            const records = new Map((await store.list()).map(record => [
+                scheduleId(record.number, record.direction), record
+            ]));
+            const memory = {
+                get: async id => records.get(id) || null,
+                set: async (id, record) => records.set(id, record),
+                list: async () => [...records.values()]
+            };
+            if (provider.listBoard) {
+                try {
+                    const board = await provider.listBoard(istParts(now()).date, direction);
+                    // Learn in memory for this search; the nightly job persists
+                    // observations. A first visit need not wait for that job.
+                    await recordBoard(memory, board, { now: now() });
+                } catch (error) {
+                    if (!records.size) throw error;
+                }
+            }
+            return memory;
+        })();
+        schedules.set(direction, { at: now(), promise });
+        try {
+            return await promise;
+        } catch (error) {
+            schedules.delete(direction);
+            throw error;
+        }
+    }
+
+    async function lookup(number, date, direction = 'Arrival') {
+        let liveError;
+        try {
+            const live = await provider.lookup(number, date, direction);
+            if (live) return live;
+        } catch (error) {
+            liveError = error;
+        }
+        if (beyondLiveWindow(date)) {
+            const memory = await scheduleStore(direction);
+            const estimated = await scheduleLookup(memory, normaliseFlightNumber(number), date, direction, { now: now() });
+            if (estimated) return estimated;
+        }
+        if (liveError) throw liveError;
+        return null;
+    }
+
+    async function search(city, date, direction = 'Arrival') {
+        const outbound = direction === 'Departure';
+        let liveError;
+        // Skyscanner's future board is always empty, so go straight to its
+        // observed timetable. Other providers may have real future schedules.
+        if (provider.name !== 'skyscanner' || !beyondLiveWindow(date)) {
+            try {
+                const flights = await (outbound
+                    ? provider.searchDepartures(city, date)
+                    : provider.searchArrivals(city, date));
+                if (flights.length || !beyondLiveWindow(date)) return flights;
+            } catch (error) {
+                liveError = error;
+            }
+        }
+        if (!beyondLiveWindow(date)) {
+            if (liveError) throw liveError;
+            return [];
+        }
+        const memory = await scheduleStore(direction);
+        const records = (await memory.list()).filter(record =>
+            (record.direction === 'departure') === outbound
+            && (outbound ? record.destination?.code : record.origin?.code) === city
+            && isDomesticFlight(record) && isSupportedCarrier(record.number));
+        const flights = (await Promise.all(records.map(record =>
+            scheduleLookup(memory, record.number, date, direction, { now: now() })
+        ))).filter(Boolean);
+        if (!flights.length && liveError) throw liveError;
+        return flights.sort((a, b) =>
+            (outbound ? a.scheduledDeparture - b.scheduledDeparture : a.scheduledArrival - b.scheduledArrival));
+    }
+
+    return { lookup, search };
+}
+
+module.exports = { createFlightSearch };

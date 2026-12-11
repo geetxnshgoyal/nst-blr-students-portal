@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "npx nodemon server.js",
+    "test:carpool": "node --test scripts/test-carpool.js scripts/test-flight-search.js",
     "students:normalize-fields": "node scripts/normalize-student-fields.js",
     "photos:migrate-base64": "node scripts/migrate-cloudinary-photos-to-base64.js",
     "photos:migrate-base64:apply": "node scripts/migrate-cloudinary-photos-to-base64.js --apply",
