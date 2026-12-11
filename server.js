@@ -98,7 +98,8 @@ const DEMO_OTP = process.env.DEMO_OTP || '';
 const CARPOOL_OTP_TTL_MS = 10 * 60 * 1000;
 const CARPOOL_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 const CARPOOL_TRAVEL_GRACE_MS = 2 * 60 * 60 * 1000;
-const CARPOOL_MAX_FUTURE_MS = 30 * 24 * 60 * 60 * 1000;
+const CARPOOL_MAX_FUTURE_DAYS = 90;
+const CARPOOL_MAX_FUTURE_MS = CARPOOL_MAX_FUTURE_DAYS * 24 * 60 * 60 * 1000;
 const CARPOOL_MAX_OTP_ATTEMPTS = 5;
 const CARPOOL_CACHE_MS = 5000;
 const CARPOOL_DIRECTIONS = new Set(['hostel', 'airport']);
@@ -1586,7 +1587,7 @@ app.post('/api/carpool/requests', apiLimiter, requireCarpoolSession, async (req,
             return res.status(400).json({ error: 'That time has already passed' });
         }
         if (travelTime > now + CARPOOL_MAX_FUTURE_MS) {
-            return res.status(400).json({ error: 'Pick a time within the next 30 days' });
+            return res.status(400).json({ error: `Pick a time within the next ${CARPOOL_MAX_FUTURE_DAYS} days` });
         }
 
         // Adding a return trip preserves the outbound journey. Editing targets

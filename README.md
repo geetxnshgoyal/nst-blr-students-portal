@@ -100,7 +100,7 @@ Filtered to the carriers this batch actually flies: IndiGo, Air India, Air India
 
 ### Schedule estimates
 
-`scripts/flight-schedule.js` watches the live board nightly and learns the repeating pattern, so a flight weeks out can still be offered a scheduled time. `scripts/flight-search.js` uses those observations for both city and number searches and can learn the current board in memory on a first visit. Estimates are labelled in the search, preview and saved trip; they carry no gate or live status. In the live window, an authoritative empty response is never replaced by a guess; an upstream outage may use only a timetable observed today or later. Freshness is measured from the observation date, allowing a fresh timetable to cover the full 30-day booking window.
+`scripts/flight-schedule.js` watches the live board nightly and learns the repeating pattern, so a flight weeks out can still be offered a scheduled time. `scripts/flight-search.js` uses those observations for both city and number searches and can learn the current board in memory on a first visit. Estimates are labelled in the search, preview and saved trip; they carry no gate or live status. In the live window, an authoritative empty response is never replaced by a guess; an upstream outage may use only a timetable observed today or later. Freshness is measured from the observation date, allowing a fresh timetable to cover the full 90-day booking window.
 
 ### Traffic
 
