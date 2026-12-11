@@ -26,6 +26,7 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
                     // observations. A first visit need not wait for that job.
                     await recordBoard(memory, board, { now: now() });
                 } catch (error) {
+                    memory.upstreamError = error;
                     if (!records.size) throw error;
                 }
             }
@@ -41,6 +42,7 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
     }
 
     async function lookup(number, date, direction = 'Arrival') {
+        const future = beyondLiveWindow(date);
         let liveError;
         try {
             const live = await provider.lookup(number, date, direction);
@@ -48,10 +50,13 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
         } catch (error) {
             liveError = error;
         }
-        if (beyondLiveWindow(date)) {
+        if (future || liveError) {
             const memory = await scheduleStore(direction);
             const estimated = await scheduleLookup(memory, normaliseFlightNumber(number), date, direction, { now: now() });
-            if (estimated) return estimated;
+            // During an outage, today's freshly observed timetable is still
+            // useful as an explicitly labelled estimate, never live status.
+            if (estimated && (future || estimated.lastSeen >= istParts(now()).date)) return estimated;
+            if (memory.upstreamError) throw memory.upstreamError;
         }
         if (liveError) throw liveError;
         return null;
@@ -59,21 +64,21 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
 
     async function search(city, date, direction = 'Arrival') {
         const outbound = direction === 'Departure';
+        const future = beyondLiveWindow(date);
         let liveError;
         // Skyscanner's future board is always empty, so go straight to its
         // observed timetable. Other providers may have real future schedules.
-        if (provider.name !== 'skyscanner' || !beyondLiveWindow(date)) {
+        if ((provider.supportsFutureDates !== false && provider.name !== 'skyscanner') || !future) {
             try {
                 const flights = await (outbound
                     ? provider.searchDepartures(city, date)
                     : provider.searchArrivals(city, date));
-                if (flights.length || !beyondLiveWindow(date)) return flights;
+                if (flights.length || !future) return flights;
             } catch (error) {
                 liveError = error;
             }
         }
-        if (!beyondLiveWindow(date)) {
-            if (liveError) throw liveError;
+        if (!future && !liveError) {
             return [];
         }
         const memory = await scheduleStore(direction);
@@ -83,8 +88,8 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
             && isDomesticFlight(record) && isSupportedCarrier(record.number));
         const flights = (await Promise.all(records.map(record =>
             scheduleLookup(memory, record.number, date, direction, { now: now() })
-        ))).filter(Boolean);
-        if (!flights.length && liveError) throw liveError;
+        ))).filter(flight => flight && (future || flight.lastSeen >= istParts(now()).date));
+        if (!flights.length && (memory.upstreamError || liveError)) throw memory.upstreamError || liveError;
         return flights.sort((a, b) =>
             (outbound ? a.scheduledDeparture - b.scheduledDeparture : a.scheduledArrival - b.scheduledArrival));
     }
