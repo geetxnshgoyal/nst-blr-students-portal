@@ -1,11 +1,11 @@
 const { recordBoard, scheduleLookup, scheduleId, istParts } = require('./flight-schedule');
-const { normaliseFlightNumber, isDomesticFlight, isSupportedCarrier } = require('./flight-provider');
+const { normaliseFlightNumber, isDomesticFlight, isSupportedCarrier, isFlightOnDate } = require('./flight-provider');
 
 // The live feed only covers the near present. Beyond that, offer explicitly
 // labelled timetable estimates using observations, never invented fixtures.
 function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 60000 } = {}) {
     const schedules = new Map();
-    const beyondLiveWindow = date => date > istParts(now() + 86400000).date;
+    const beyondLiveWindow = date => date > istParts(now() + (provider.liveWindowDays ?? 1) * 86400000).date;
 
     async function scheduleStore(direction) {
         const hit = schedules.get(direction);
@@ -44,11 +44,14 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
     async function lookup(number, date, direction = 'Arrival') {
         const future = beyondLiveWindow(date);
         let liveError;
-        try {
-            const live = await provider.lookup(number, date, direction);
-            if (live) return live;
-        } catch (error) {
-            liveError = error;
+        if (!future || provider.supportsFutureDates !== false) {
+            try {
+                const live = await provider.lookup(number, date, direction);
+                if (live && isFlightOnDate(live, date, direction)) return live;
+                if (live) throw new Error('Flight provider returned a different travel date');
+            } catch (error) {
+                liveError = error;
+            }
         }
         if (future || liveError) {
             const memory = await scheduleStore(direction);
@@ -70,9 +73,9 @@ function createFlightSearch(provider, store, { now = Date.now, cacheMs = 5 * 600
         // observed timetable. Other providers may have real future schedules.
         if ((provider.supportsFutureDates !== false && provider.name !== 'skyscanner') || !future) {
             try {
-                const flights = await (outbound
+                const flights = (await (outbound
                     ? provider.searchDepartures(city, date)
-                    : provider.searchArrivals(city, date));
+                    : provider.searchArrivals(city, date))).filter(flight => isFlightOnDate(flight, date, direction));
                 if (flights.length || !future) return flights;
             } catch (error) {
                 liveError = error;

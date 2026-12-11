@@ -10,8 +10,21 @@ if (process.argv.includes('--fixture')) {
         FIREBASE_PROJECT_ID: '', FIREBASE_CLIENT_EMAIL: '', FIREBASE_PRIVATE_KEY: '',
         SMTP_HOST: 'smtp.example.test', SMTP_USER: 'test@example.test', SMTP_PASS: 'test-only',
         SMTP_FROM: 'test@example.test', GOOGLE_MAPS_API_KEY: '',
+        CRON_SECRET: 'carpool-test-cron',
         BIRTHDAY_RUN_ON_START: '', DOTENV_CONFIG_QUIET: 'true'
     });
+    if (process.env.CARPOOL_TEST_SCENARIO === 'partial-flight-schedule') {
+        const providers = require('./flight-provider');
+        const stub = providers.stubProvider();
+        const today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+        providers.getFlightProvider = () => ({
+            ...stub,
+            listBoard: async (date, direction) => {
+                if (date !== today) throw new Error('Tomorrow board unavailable');
+                return direction === 'Departure' ? stub.searchDepartures('DEL', date) : stub.searchArrivals('DEL', date);
+            }
+        });
+    }
     const messages = [];
     require('nodemailer').createTransport = () => ({
         sendMail: async ({ to, subject }) => { messages.push({ to, subject }); }
@@ -233,5 +246,28 @@ if (process.argv.includes('--fixture')) {
         assert.equal((await fetch(`${base}/api/carpool/requests`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
         })).status, 401);
+    });
+
+    test('nightly refresh preserves successful boards when tomorrow’s source fails', { timeout: 10000 }, async () => {
+        const partial = fork(__filename, ['--fixture'], {
+            env: { ...process.env, CARPOOL_TEST_SCENARIO: 'partial-flight-schedule' },
+            stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+        });
+        try {
+            const [{ base: partialBase }] = await once(partial, 'message');
+            const url = `${partialBase}/api/cron/flight-schedule`;
+            assert.equal((await fetch(url)).status, 401);
+            const response = await fetch(url, { headers: { Authorization: 'Bearer carpool-test-cron' } });
+            assert.equal(response.status, 200);
+            const result = await response.json();
+            assert.equal(result.success, true);
+            assert.equal(result.degraded, true);
+            assert.equal(result.failures.length, 2);
+            assert.equal(result.written, 4);
+        } finally {
+            const exited = once(partial, 'exit');
+            partial.kill();
+            await exited;
+        }
     });
 }

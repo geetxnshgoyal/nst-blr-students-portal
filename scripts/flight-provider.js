@@ -215,6 +215,14 @@ function toEpoch(value) {
     return Number.isNaN(parsed.getTime()) ? null : parsed.getTime();
 }
 
+function isFlightOnDate(flight, date, direction = 'Arrival') {
+    const time = direction === 'Departure'
+        ? flight.scheduledDeparture ?? flight.estimatedDeparture
+        : flight.scheduledArrival ?? flight.estimatedArrival ?? flight.actualArrival;
+    return Number.isFinite(time)
+        && new Date(time + 5.5 * 3600000).toISOString().slice(0, 10) === date;
+}
+
 /* ------------------------------------------------------------------ *
  * Stub: deterministic canned data, no network, no key.
  * ------------------------------------------------------------------ */
@@ -414,13 +422,16 @@ function blrAodbProvider({ fetchImpl = fetch, timeoutMs = 12000, cacheMs = BLR_C
     return {
         name: 'blr-aodb',
         supportsFutureDates: false,
+        liveWindowDays: 0,
         async listBoard(date, direction = 'Arrival') {
-            return (await fetchDay(date, direction)).map(row => fromAodbRow(row, date, direction));
+            return (await fetchDay(date, direction)).map(row => fromAodbRow(row, date, direction))
+                .filter(flight => isFlightOnDate(flight, date, direction));
         },
         async lookup(flightNumber, date, direction = 'Arrival') {
             const wanted = normaliseFlightNumber(flightNumber);
             const rows = await fetchDay(date, direction);
-            const row = rows.find(r => normaliseFlightNumber(r.flightNumber) === wanted);
+            const row = rows.find(r => normaliseFlightNumber(r.flightNumber) === wanted
+                && isFlightOnDate(fromAodbRow(r, date, direction), date, direction));
             return row ? fromAodbRow(row, date, direction) : null;
         },
         async searchArrivals(originCode, date) {
@@ -430,6 +441,7 @@ function blrAodbProvider({ fetchImpl = fetch, timeoutMs = 12000, cacheMs = BLR_C
                 .filter(r => (r.originAirport?.code || '').toUpperCase() === from)
                 .filter(r => isSupportedCarrier(r.flightNumber))
                 .map(r => fromAodbRow(r, date, 'Arrival'))
+                .filter(flight => isFlightOnDate(flight, date, 'Arrival'))
                 .filter(f => Number.isFinite(f.scheduledArrival))
                 .sort((a, b) => a.scheduledArrival - b.scheduledArrival);
         },
@@ -440,6 +452,7 @@ function blrAodbProvider({ fetchImpl = fetch, timeoutMs = 12000, cacheMs = BLR_C
                 .filter(r => (r.destinationAirport?.code || '').toUpperCase() === to)
                 .filter(r => isSupportedCarrier(r.flightNumber))
                 .map(r => fromAodbRow(r, date, 'Departure'))
+                .filter(flight => isFlightOnDate(flight, date, 'Departure'))
                 .filter(f => Number.isFinite(f.scheduledDeparture))
                 .sort((a, b) => a.scheduledDeparture - b.scheduledDeparture);
         }
@@ -603,6 +616,7 @@ function skyscannerProvider({ fetchImpl = fetch, timeoutMs = 15000, cacheMs = SK
     return {
         name: 'skyscanner',
         supportsFutureDates: false,
+        liveWindowDays: 1,
         /**
          * Every flight on one side of the board for one day, unfiltered by
          * carrier. The nightly schedule snapshot needs the whole picture, not
@@ -777,6 +791,13 @@ function fallbackProvider(providers, { now = Date.now, cooldownMs = 60000 } = {}
         let answered = false;
         for (const provider of providers) {
             if (typeof provider[method] !== 'function') continue;
+            const date = args[method === 'listBoard' ? 0 : 1];
+            const lastLiveDate = new Date(now() + 5.5 * 3600000 + (provider.liveWindowDays ?? 1) * 86400000)
+                .toISOString().slice(0, 10);
+            if (provider.supportsFutureDates === false && date > lastLiveDate) {
+                lastError = new Error('Live flight data does not cover that date');
+                continue;
+            }
             const failure = failed.get(provider.name);
             if (failure && now() < failure.until) {
                 lastError = failure.error;
@@ -796,6 +817,7 @@ function fallbackProvider(providers, { now = Date.now, cooldownMs = 60000 } = {}
     }
     return {
         name: 'automatic', supportsFutureDates: false,
+        liveWindowDays: Math.max(...providers.map(provider => provider.liveWindowDays ?? 1)),
         lookup: (...args) => call('lookup', ...args),
         searchArrivals: (...args) => call('searchArrivals', ...args),
         searchDepartures: (...args) => call('searchDepartures', ...args),
@@ -857,6 +879,7 @@ module.exports = {
     normaliseFlightNumber,
     isValidFlightNumber,
     isValidFlightDate,
+    isFlightOnDate,
     mapAeroStatus,
     STATUSES
 };

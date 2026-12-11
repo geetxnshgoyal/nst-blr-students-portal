@@ -126,6 +126,11 @@ test('airport provider lists both complete boards for timetable learning', async
     assert.ok(Number.isFinite(departing[0].scheduledDeparture));
     assert.ok(urls[0].endsWith('/20261211/Arrival'));
     assert.ok(urls[1].endsWith('/20261211/Departure'));
+    // The real airport endpoint can ignore the requested date. Its timestamp
+    // must take precedence over the date we put in the normalized object.
+    assert.deepEqual(await provider.listBoard('2026-12-23', 'Departure'), []);
+    assert.deepEqual(await provider.searchDepartures('DEL', '2026-12-23'), []);
+    assert.equal(await provider.lookup('6E505', '2026-12-23', 'Departure'), null);
 });
 
 test('blocked providers plus a stale timetable report unavailability instead of empty search results', async () => {
@@ -153,6 +158,50 @@ test('a current-day upstream outage can use only freshly observed, clearly label
     await recordBoard(staleForToday, await stubProvider().searchArrivals('DEL', '2026-12-10'));
     const unavailable = createFlightSearch(provider, staleForToday, { now: () => now });
     await assert.rejects(unavailable.search('DEL', '2026-12-11'), /upstream denied/);
+});
+
+test('live-only providers are never asked to resolve a future flight number', async () => {
+    const provider = liveProvider();
+    provider.supportsFutureDates = false;
+    provider.lookup = async () => { throw new Error('must not query a live-only provider for future dates'); };
+    const search = createFlightSearch(provider, memoryStore(), { now: () => now });
+    for (const [date, direction] of [['2026-12-23', 'Departure'], ['2027-01-08', 'Arrival']]) {
+        const flight = await search.lookup('6E505', date, direction);
+        assert.equal(flight.estimated, true);
+        const time = direction === 'Departure' ? flight.scheduledDeparture : flight.scheduledArrival;
+        assert.equal(new Date(time + 5.5 * 3600000).toISOString().slice(0, 10), date);
+    }
+});
+
+test('a live response labelled with the requested date is rejected when its timestamp is for today', async () => {
+    const provider = liveProvider();
+    provider.lookup = async (number, date, direction) => ({
+        ...await stubProvider().lookup(number, '2026-12-11', direction), date
+    });
+    const search = createFlightSearch(provider, memoryStore(), { now: () => now });
+    const flight = await search.lookup('6E505', '2027-01-08', 'Departure');
+    assert.equal(flight.estimated, true);
+    assert.equal(new Date(flight.scheduledDeparture + 5.5 * 3600000).toISOString().slice(0, 10), '2027-01-08');
+});
+
+test('tomorrow skips a today-only source and uses fresh estimates if the other provider is down', async () => {
+    const stub = stubProvider();
+    const airport = {
+        name: 'airport', supportsFutureDates: false, liveWindowDays: 0,
+        listBoard: (date, direction) => direction === 'Departure'
+            ? stub.searchDepartures('DEL', date) : stub.searchArrivals('DEL', date),
+        searchDepartures: async () => { throw new Error('must not query tomorrow on a today-only source'); },
+        lookup: async () => { throw new Error('must not query tomorrow on a today-only source'); }
+    };
+    const denied = {
+        name: 'denied', supportsFutureDates: false, liveWindowDays: 1,
+        searchDepartures: async () => { throw new Error('403'); },
+        lookup: async () => { throw new Error('403'); }
+    };
+    const provider = fallbackProvider([airport, denied], { now: () => now });
+    const search = createFlightSearch(provider, memoryStore(), { now: () => now });
+    assert.ok((await search.search('DEL', '2026-12-12', 'Departure')).every(flight => flight.estimated));
+    assert.equal((await search.lookup('6E505', '2026-12-12', 'Departure')).estimated, true);
 });
 
 test('AeroDataBox supports departure search and selects the BLR departure leg on lookup', async () => {

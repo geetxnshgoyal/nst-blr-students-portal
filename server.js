@@ -2250,21 +2250,33 @@ app.get('/api/cron/flight-schedule', async (req, res) => {
         const istTomorrow = new Date(Date.now() + 5.5 * 60 * 60 * 1000 + 86400000).toISOString().slice(0, 10);
 
         const totals = { written: 0, skipped: 0 };
+        const failures = [];
         for (const date of [istToday, istTomorrow]) {
             for (const direction of ['Arrival', 'Departure']) {
-                const board = await flightProvider.listBoard(date, direction);
-                // Only what we would ever serve. An international row would just
-                // be rejected at lookup, so there is no point learning it.
-                const domestic = board.filter(isDomesticFlight);
-                const result = await recordBoard(flightScheduleStore, domestic);
-                totals.written += result.written;
-                totals.skipped += result.skipped;
+                try {
+                    const board = await flightProvider.listBoard(date, direction);
+                    // One update per flight, with bounded parallel writes to
+                    // keep a full airport board within the function budget.
+                    const domestic = [...new Map(board.filter(isDomesticFlight).map(flight => [flight.number, flight])).values()];
+                    for (let start = 0; start < domestic.length; start += 20) {
+                        const results = await Promise.all(domestic.slice(start, start + 20)
+                            .map(flight => recordBoard(flightScheduleStore, [flight])));
+                        totals.written += results.reduce((sum, result) => sum + result.written, 0);
+                        totals.skipped += results.reduce((sum, result) => sum + result.skipped, 0);
+                    }
+                } catch (error) {
+                    failures.push({ date, direction });
+                    console.error(`Flight schedule board failed: ${date} ${direction}`, error);
+                }
             }
+        }
+        if (!totals.written && failures.length) {
+            return res.status(503).json({ success: false, error: 'No flight observations could be refreshed', failures });
         }
 
         const { removed } = await pruneSchedule(flightScheduleStore, { today: istToday });
         console.log(`Flight schedule: ${totals.written} observations, ${removed} stale entries dropped.`);
-        res.json({ success: true, dates: [istToday, istTomorrow], ...totals, removed });
+        res.json({ success: true, dates: [istToday, istTomorrow], ...totals, removed, degraded: failures.length > 0, failures });
     } catch (err) {
         console.error('❌ Cron: Flight schedule error:', err);
         res.status(500).json({ error: 'Failed to refresh the flight schedule', details: err.message });
