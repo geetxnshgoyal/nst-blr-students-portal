@@ -176,12 +176,24 @@
         </header>
 
         <main class="page">
+            <section id="my-trips-panel" class="my-trips hidden" aria-label="Your trips">
+                <div class="section-head">
+                    <h2 class="section-title">Your trips</h2>
+                    <button type="button" id="add-trip-btn" class="btn btn-quiet">Add a trip</button>
+                </div>
+                <div class="field">
+                    <label for="my-trip-select">View trip and matches</label>
+                    <select id="my-trip-select"></select>
+                </div>
+            </section>
+            <p class="status-msg" id="board-status" role="status" aria-live="polite"></p>
             <!-- State A: choose a direction -->
             <section id="home-dashboard" class="pick">
                 <div class="pick-head">
+                    <button type="button" id="back-to-trips-btn" class="btn btn-quiet hidden">Back to my trips</button>
                     <p class="eyebrow">Step 1 of 2</p>
                     <h1 class="pick-title">Where are you headed?</h1>
-                    <p class="lede">Pick a direction, add your time, and we'll watch the board for you.</p>
+                    <p class="lede">Post your outbound and return trips separately. We'll find matches for each one.</p>
                 </div>
 
                 <div class="pick-grid">
@@ -233,7 +245,7 @@
                     </div>
                 </div>
 
-                <form id="create-request-form" novalidate>
+                <form id="create-request-form" aria-labelledby="form-title" novalidate>
                     <!-- City first: most students know where they're flying from
                          long before they can recite a flight number. -->
                     <div id="flight-block" class="hidden">

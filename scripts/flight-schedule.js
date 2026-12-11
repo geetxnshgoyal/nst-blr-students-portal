@@ -117,14 +117,14 @@ async function recordBoard(store, flights, { now = Date.now() } = {}) {
  * What we believe about this flight on a date the live board cannot reach.
  * Returns null when we have never seen it, or when what we knew has gone stale.
  */
-async function scheduleLookup(store, number, date, direction = 'Arrival') {
+async function scheduleLookup(store, number, date, direction = 'Arrival', { now = Date.now() } = {}) {
     const outbound = String(direction).toLowerCase() === 'departure';
     const record = await store.get(scheduleId(number, outbound ? 'departure' : 'arrival'));
     if (!record || !record.localTime) return null;
 
-    const age = daysBetween(record.lastSeen, date);
-    // Only judge staleness for dates after the last sighting. Asking about a
-    // date in the past is not the record's fault.
+    // Freshness is the age of the observation, not how far ahead someone flies.
+    // A timetable seen today can still estimate a trip four weeks from now.
+    const age = daysBetween(record.lastSeen, istParts(now).date);
     if (age !== null && age > STALE_AFTER_DAYS) return null;
 
     const scheduled = new Date(`${date}T${record.localTime}:00+05:30`).getTime();

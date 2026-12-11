@@ -206,7 +206,7 @@ function isValidFlightNumber(value) {
 function isValidFlightDate(value) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
     const parsed = new Date(`${value}T00:00:00Z`);
-    return !Number.isNaN(parsed.getTime());
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
 function toEpoch(value) {
@@ -672,11 +672,12 @@ function mapAeroStatus(raw) {
 function aeroDataBoxProvider(apiKey, { fetchImpl = fetch, timeoutMs = 8000, minGapMs = 1100 } = {}) {
     // The free tier allows one request per second. A day of arrivals is two
     // windowed calls, so firing them back to back earns a 429.
-    let lastCallAt = 0;
+    let nextCallAt = 0;
     async function throttle() {
-        const wait = lastCallAt + minGapMs - Date.now();
+        const at = Math.max(Date.now(), nextCallAt);
+        nextCallAt = at + minGapMs;
+        const wait = at - Date.now();
         if (wait > 0) await new Promise(r => setTimeout(r, wait));
-        lastCallAt = Date.now();
     }
 
     async function getJson(url) {
@@ -697,100 +698,77 @@ function aeroDataBoxProvider(apiKey, { fetchImpl = fetch, timeoutMs = 8000, minG
         return res.json();
     }
 
-    function fromArrivalLeg(leg, date) {
+    function fromLeg(leg, date, direction = 'Arrival') {
+        const outbound = direction === 'Departure';
         const arrival = leg.arrival || {};
         const departure = leg.departure || {};
         return {
             number: normaliseFlightNumber(leg.number),
             airline: leg.airline?.name || CARRIERS[carrierOf(leg.number)] || null,
             date,
+            direction: outbound ? 'departure' : 'arrival',
             origin: {
-                code: departure.airport?.iata || null,
-                name: departure.airport?.municipalityName || departure.airport?.name || null
+                code: departure.airport?.iata || (outbound ? HOME_AIRPORT : null),
+                name: departure.airport?.municipalityName || departure.airport?.name || (outbound ? 'Bengaluru' : null)
             },
-            destination: { code: HOME_AIRPORT, name: 'Bengaluru' },
+            destination: {
+                code: arrival.airport?.iata || (!outbound ? HOME_AIRPORT : null),
+                name: arrival.airport?.municipalityName || arrival.airport?.name || (!outbound ? 'Bengaluru' : null)
+            },
+            scheduledDeparture: toEpoch(departure.scheduledTime?.utc),
+            estimatedDeparture: toEpoch(departure.predictedTime?.utc || departure.revisedTime?.utc),
             scheduledArrival: toEpoch(arrival.scheduledTime?.utc),
             estimatedArrival: toEpoch(arrival.predictedTime?.utc || arrival.revisedTime?.utc),
             actualArrival: toEpoch(arrival.actualTime?.utc || arrival.runwayTime?.utc),
             status: mapAeroStatus(leg.status),
-            terminal: arrival.terminal || null,
-            belt: arrival.baggageBelt || null
+            terminal: (outbound ? departure.terminal : arrival.terminal) || null,
+            belt: outbound ? null : arrival.baggageBelt || null
         };
+    }
+
+    async function searchBoard(cityCode, date, direction) {
+        const outbound = direction === 'Departure';
+        const city = String(cityCode || '').toUpperCase();
+        // The airport feed caps each call at a 12 hour window.
+        const windows = [[`${date}T00:00`, `${date}T11:59`], [`${date}T12:00`, `${date}T23:59`]];
+        const legs = [];
+        for (const [start, end] of windows) {
+            const url = `https://${AERO_HOST}/flights/airports/iata/${HOME_AIRPORT}/${start}/${end}`
+                + `?withLeg=true&direction=${direction}&withCancelled=false`
+                + '&withCodeshared=false&withCargo=false&withPrivate=false&withLocation=false';
+            const body = await getJson(url);
+            const rows = outbound ? body?.departures : body?.arrivals;
+            if (Array.isArray(rows)) legs.push(...rows);
+        }
+        return legs
+            .filter(leg => ((outbound ? leg.arrival : leg.departure)?.airport?.iata || '').toUpperCase() === city)
+            .filter(leg => isSupportedCarrier(leg.number))
+            .map(leg => fromLeg(leg, date, direction))
+            .filter(flight => Number.isFinite(outbound ? flight.scheduledDeparture : flight.scheduledArrival))
+            .sort((a, b) => outbound
+                ? a.scheduledDeparture - b.scheduledDeparture : a.scheduledArrival - b.scheduledArrival);
     }
 
     return {
         name: 'aerodatabox',
-        async searchArrivals(originCode, date) {
-            const from = String(originCode || '').toUpperCase();
-            // The airport feed caps each call at a 12 hour window, so a full day
-            // is two calls. Only arrivals are requested.
-            const windows = [[`${date}T00:00`, `${date}T11:59`], [`${date}T12:00`, `${date}T23:59`]];
-            const legs = [];
-
-            for (const [start, end] of windows) {
-                const url = `https://${AERO_HOST}/flights/airports/iata/${HOME_AIRPORT}/${start}/${end}`
-                    + '?withLeg=true&direction=Arrival&withCancelled=false'
-                    + '&withCodeshared=false&withCargo=false&withPrivate=false&withLocation=false';
-                const body = await getJson(url);
-                if (body?.arrivals) legs.push(...body.arrivals);
-            }
-
-            return legs
-                .filter(leg => (leg.departure?.airport?.iata || '').toUpperCase() === from)
-                .filter(leg => isSupportedCarrier(leg.number))
-                .map(leg => fromArrivalLeg(leg, date))
-                .filter(flight => Number.isFinite(flight.scheduledArrival))
-                .sort((a, b) => a.scheduledArrival - b.scheduledArrival);
-        },
-        async lookup(flightNumber, date) {
+        searchArrivals: (originCode, date) => searchBoard(originCode, date, 'Arrival'),
+        searchDepartures: (destinationCode, date) => searchBoard(destinationCode, date, 'Departure'),
+        async lookup(flightNumber, date, direction = 'Arrival') {
+            const outbound = direction === 'Departure';
             const number = normaliseFlightNumber(flightNumber);
             const url = `https://${AERO_HOST}/flights/number/${number}/${date}`
                 + '?withAircraftImage=false&withLocation=false';
 
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-            let res;
-            try {
-                res = await fetchImpl(url, {
-                    headers: { 'X-RapidAPI-Key': apiKey, 'X-RapidAPI-Host': AERO_HOST },
-                    signal: controller.signal
-                });
-            } finally {
-                clearTimeout(timer);
-            }
-
-            if (res.status === 404) return null;
-            if (!res.ok) throw new Error(`flight lookup failed (${res.status})`);
-
-            const body = await res.json();
-            const leg = Array.isArray(body) ? body[0] : body;
-            if (!leg || !leg.arrival) return null;
-
-            const arrival = leg.arrival;
-            const departure = leg.departure || {};
-
-            return {
-                number,
-                airline: leg.airline?.name || null,
-                date,
-                origin: {
-                    code: departure.airport?.iata || null,
-                    name: departure.airport?.municipalityName || departure.airport?.name || null
-                },
-                destination: {
-                    code: arrival.airport?.iata || null,
-                    name: arrival.airport?.municipalityName || arrival.airport?.name || null
-                },
-                scheduledArrival: toEpoch(arrival.scheduledTime?.utc),
-                estimatedArrival: toEpoch(arrival.predictedTime?.utc || arrival.revisedTime?.utc),
-                actualArrival: toEpoch(arrival.actualTime?.utc || arrival.runwayTime?.utc),
-                status: mapAeroStatus(leg.status),
-                terminal: arrival.terminal || null,
-                // Present only sometimes, and only for some airports. Display it
-                // when it turns up; never build a notification on it.
-                belt: arrival.baggageBelt || null
-            };
+            const body = await getJson(url);
+            const legs = Array.isArray(body) ? body : body ? [body] : [];
+            const leg = legs.find(candidate => {
+                const movement = outbound ? candidate.departure : candidate.arrival;
+                if (movement?.airport?.iata !== HOME_AIRPORT) return false;
+                const scheduled = toEpoch(movement.scheduledTime?.utc);
+                return scheduled === null
+                    || new Date(scheduled + 5.5 * 3600000).toISOString().slice(0, 10) === date;
+            });
+            return leg ? fromLeg(leg, date, direction) : null;
         }
     };
 }

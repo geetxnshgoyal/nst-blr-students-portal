@@ -26,7 +26,7 @@ npm run dev
 | `/admin.html` | Admin directory |
 | `/intake` | First-year intake (volunteers) |
 
-Without Firebase credentials the carpool falls back to in-memory storage, so it runs locally with nothing configured. Without a flight API key it serves canned flights. Nothing hard-fails on missing config.
+Without Firebase credentials the carpool falls back to in-memory storage. Flight search uses Skyscanner without an API key; set `FLIGHT_PROVIDER=stub` for canned flights while working offline.
 
 ---
 
@@ -54,6 +54,19 @@ Defaults: 25 min to clear the belt inbound; 2 h at the airport plus a 1 h 30 dri
 
 **Manual time entry is always available.** Unknown flight, bad number, provider timeout, missing key, quota exhausted — every failure path lands there rather than dead-ending. The flight API is an enhancement, never a dependency.
 
+### Outbound and return trips
+
+Students can post multiple trips. Use **Add a trip** for a return journey, then
+**View trip and matches** to switch between them. Editing or cancelling a trip
+affects only that journey. Matches and notification claims are per pair of trips;
+editing retains the same trip ID, while a return trip gets its own introduction.
+
+The create endpoint accepts an optional `requestId` to edit one owned trip.
+`GET /api/carpool/overview?requestId=…` returns its matches and the owner's
+`myRequests` list. Cancellation accepts `{ requestId }`; omitting it is allowed
+only when the student has at most one trip, so an older client cannot erase a
+return journey accidentally.
+
 ### Matching
 
 Two trips match when they share a direction and their times fall inside the tighter of the two tolerances. Both travellers get one email each with the other's WhatsApp link and a prefilled message.
@@ -68,7 +81,8 @@ All providers sit behind one interface in `scripts/flight-provider.js` and retur
 
 | Provider | Selected by | Notes |
 |---|---|---|
-| **AeroDataBox** | `FLIGHT_API_KEY` set (default) | Via RapidAPI. Answers **future dates**, which is the requirement. Free tier: 600 units/month, 1 req/sec — the client throttles to match. |
+| **Skyscanner** | Default | No API key; live board covers the near present. Future searches use labelled timetable estimates. |
+| **AeroDataBox** | `FLIGHT_PROVIDER=aerodatabox` and `FLIGHT_API_KEY` | Via RapidAPI. Supports arrival and departure searches and future dates; calls are throttled. |
 | **stub** | `FLIGHT_PROVIDER=stub` | Canned flights, no network. Used by every test. |
 | **blr-aodb** | `FLIGHT_PROVIDER=blr-aodb` | BLR's own feed. **Opt-in, not recommended** — see below. |
 
@@ -85,7 +99,7 @@ Filtered to the carriers this batch actually flies: IndiGo, Air India, Air India
 
 ### Schedule estimates
 
-`scripts/flight-schedule.js` watches the live board nightly and learns the repeating pattern, so a flight weeks out can still be offered a scheduled time. Estimates are labelled as estimates, carry no gate or live status, and are dropped the moment the flight enters the real live window.
+`scripts/flight-schedule.js` watches the live board nightly and learns the repeating pattern, so a flight weeks out can still be offered a scheduled time. `scripts/flight-search.js` uses those observations for both city and number searches and can learn the current board in memory on a first visit. Estimates are labelled in the search, preview and saved trip; they carry no gate or live status and are dropped when the flight enters the real live window. Freshness is measured from the observation date, allowing a fresh timetable to cover the full 30-day booking window.
 
 ### Traffic
 
