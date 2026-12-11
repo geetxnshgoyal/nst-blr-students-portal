@@ -152,7 +152,7 @@ const smtpConfig = {
 
 const mailer = smtpConfig.host && smtpConfig.auth ? nodemailer.createTransport(smtpConfig) : null;
 
-// Skyscanner by default, which needs no key but does need the network. Set
+// Airport board with Skyscanner failover; neither needs a key. Set
 // FLIGHT_PROVIDER=stub to work offline against canned flights.
 const flightProvider = getFlightProvider();
 // Live traffic when GOOGLE_MAPS_API_KEY and HOSTEL_LATLNG are set, a flat

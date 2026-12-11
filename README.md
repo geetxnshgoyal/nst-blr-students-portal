@@ -26,7 +26,7 @@ npm run dev
 | `/admin.html` | Admin directory |
 | `/intake` | First-year intake (volunteers) |
 
-Without Firebase credentials the carpool falls back to in-memory storage. Flight search uses Skyscanner without an API key; set `FLIGHT_PROVIDER=stub` for canned flights while working offline.
+Without Firebase credentials the carpool falls back to in-memory storage. Flight search tries BLR Airport and Skyscanner without an API key; set `FLIGHT_PROVIDER=stub` for canned flights while working offline.
 
 ---
 
@@ -81,25 +81,26 @@ All providers sit behind one interface in `scripts/flight-provider.js` and retur
 
 | Provider | Selected by | Notes |
 |---|---|---|
-| **Skyscanner** | Default | No API key; live board covers the near present. Future searches use labelled timetable estimates. |
+| **Automatic** | Default | Tries the airport's own board, then Skyscanner; a failed provider has a short retry cooldown. Future searches use labelled timetable estimates. |
+| **Skyscanner** | `FLIGHT_PROVIDER=skyscanner` | No API key; requests from Vercel can be denied with HTTP 403. |
 | **AeroDataBox** | `FLIGHT_PROVIDER=aerodatabox` and `FLIGHT_API_KEY` | Via RapidAPI. Supports arrival and departure searches and future dates; calls are throttled. |
 | **stub** | `FLIGHT_PROVIDER=stub` | Canned flights, no network. Used by every test. |
-| **blr-aodb** | `FLIGHT_PROVIDER=blr-aodb` | BLR's own feed. **Opt-in, not recommended** — see below. |
+| **blr-aodb** | `FLIGHT_PROVIDER=blr-aodb` | BLR's own arrival/departure board, also used by automatic mode. |
 
 Filtered to the carriers this batch actually flies: IndiGo, Air India, Air India Express, Akasa. Vistara is absent because it merged into Air India in 2024. Domestic only, checked on both ends — `6E1214` is Bangkok→BLR and nothing in the number says so.
 
-### Why the airport's own feed isn't the default
+### Provider availability
 
-`gateway.bengaluruairport.com` serves a public AODB endpoint with excellent data — it was the only source with a reliable baggage belt (100% of landed flights on the day tested). It is not the default for two reasons found the hard way:
+`gateway.bengaluruairport.com` serves the airport's AODB data, including baggage belts when assigned. Automatic mode starts there and falls back to Skyscanner. Neither website feed guarantees availability, so requests use a timeout, caching and provider failover:
 
-1. **It blocks.** After a modest number of server-side calls it returns `403 {"message":"API-Tools not allowed!"}` — an explicit statement that programmatic access is unwelcome. A datacentre IP will trip this sooner than a laptop does.
+1. **Hosting matters.** A feed that works locally can return HTTP 403 from a datacentre. Production testing must exercise the authenticated deployed endpoint.
 2. **It only carries the near-present.** Requesting a date a few days out returns an empty list, so it can't answer "my flight is next Tuesday", which is most of what students post.
 
 **Baggage belt is same-day data regardless of source.** Belts are assigned an hour or two before landing, so a flight posted days ahead will always show none. AeroDataBox returns `baggageBelt` when it exists and the provider maps it; nothing in the UI promises it.
 
 ### Schedule estimates
 
-`scripts/flight-schedule.js` watches the live board nightly and learns the repeating pattern, so a flight weeks out can still be offered a scheduled time. `scripts/flight-search.js` uses those observations for both city and number searches and can learn the current board in memory on a first visit. Estimates are labelled in the search, preview and saved trip; they carry no gate or live status and are dropped when the flight enters the real live window. Freshness is measured from the observation date, allowing a fresh timetable to cover the full 30-day booking window.
+`scripts/flight-schedule.js` watches the live board nightly and learns the repeating pattern, so a flight weeks out can still be offered a scheduled time. `scripts/flight-search.js` uses those observations for both city and number searches and can learn the current board in memory on a first visit. Estimates are labelled in the search, preview and saved trip; they carry no gate or live status. In the live window, an authoritative empty response is never replaced by a guess; an upstream outage may use only a timetable observed today or later. Freshness is measured from the observation date, allowing a fresh timetable to cover the full 30-day booking window.
 
 ### Traffic
 

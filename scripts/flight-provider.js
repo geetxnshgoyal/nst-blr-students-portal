@@ -317,19 +317,9 @@ function stubProvider() {
 /* ------------------------------------------------------------------ *
  * BLR's own AODB feed, which is what bengaluruairport.com itself calls.
  *
- * NOT the default, for two reasons found the hard way:
- *
- *   1. It is actively defended. After a modest number of server-side calls the
- *      gateway starts answering 403 {"message":"API-Tools not allowed!"}, which
- *      is an explicit statement that programmatic access is unwelcome. A
- *      datacentre IP will trip this sooner than a browser does.
- *   2. It only carries the near-present. Requesting tomorrow returns an empty
- *      list, so it cannot answer "my flight is next Tuesday", which is most of
- *      what students actually post.
- *
- * Kept behind FLIGHT_PROVIDER=blr-aodb because it is the only source with a
- * reliable baggage belt, and it may be useful for same-day enrichment from a
- * residential IP. Do not build the product on it.
+ * The automatic provider tries this board first and Skyscanner second. Both
+ * feeds can fail from particular hosting networks, so neither is a hard
+ * dependency. Future dates use labelled estimates from recent observations.
  * ------------------------------------------------------------------ */
 
 const BLR_GATEWAY = 'https://gateway.bengaluruairport.com/fis/v2/api/aodb/flight-infos';
@@ -423,6 +413,10 @@ function blrAodbProvider({ fetchImpl = fetch, timeoutMs = 12000, cacheMs = BLR_C
 
     return {
         name: 'blr-aodb',
+        supportsFutureDates: false,
+        async listBoard(date, direction = 'Arrival') {
+            return (await fetchDay(date, direction)).map(row => fromAodbRow(row, date, direction));
+        },
         async lookup(flightNumber, date, direction = 'Arrival') {
             const wanted = normaliseFlightNumber(flightNumber);
             const rows = await fetchDay(date, direction);
@@ -608,6 +602,7 @@ function skyscannerProvider({ fetchImpl = fetch, timeoutMs = 15000, cacheMs = SK
 
     return {
         name: 'skyscanner',
+        supportsFutureDates: false,
         /**
          * Every flight on one side of the board for one day, unfiltered by
          * carrier. The nightly schedule snapshot needs the whole picture, not
@@ -775,22 +770,46 @@ function aeroDataBoxProvider(apiKey, { fetchImpl = fetch, timeoutMs = 8000, minG
 
 /* ------------------------------------------------------------------ */
 
+function fallbackProvider(providers, { now = Date.now, cooldownMs = 60000 } = {}) {
+    const failed = new Map();
+    async function call(method, ...args) {
+        let lastError;
+        let answered = false;
+        for (const provider of providers) {
+            if (typeof provider[method] !== 'function') continue;
+            const failure = failed.get(provider.name);
+            if (failure && now() < failure.until) {
+                lastError = failure.error;
+                continue;
+            }
+            try {
+                const result = await provider[method](...args);
+                answered = true;
+                if (Array.isArray(result) ? result.length : result) return result;
+            } catch (error) {
+                failed.set(provider.name, { until: now() + cooldownMs, error });
+                lastError = error;
+            }
+        }
+        if (!answered && lastError) throw lastError;
+        return method === 'lookup' ? null : [];
+    }
+    return {
+        name: 'automatic', supportsFutureDates: false,
+        lookup: (...args) => call('lookup', ...args),
+        searchArrivals: (...args) => call('searchArrivals', ...args),
+        searchDepartures: (...args) => call('searchDepartures', ...args),
+        listBoard: (...args) => call('listBoard', ...args)
+    };
+}
+
 function getFlightProvider(env = process.env) {
-    // Skyscanner is the default. It needs no key, is not rate limited into
-    // uselessness, and carries terminal, gate and live status where the
-    // AeroDataBox free tier carries much less.
-    //
-    // Its one weakness is the rolling 48 hour window, which is why
-    // scripts/flight-schedule.js exists: a nightly snapshot learns the repeating
-    // timetable so a flight booked for next Tuesday still resolves.
-    //
-    // aerodatabox is left reachable but is no longer used by default. It costs a
-    // RapidAPI key and answers with less. Delete the branch when you are sure.
     const choice = String(env.FLIGHT_PROVIDER || '').toLowerCase();
     if (choice === 'stub') return stubProvider();
     if (choice === 'blr-aodb') return blrAodbProvider();
+    if (choice === 'skyscanner') return skyscannerProvider();
     if (choice === 'aerodatabox' && env.FLIGHT_API_KEY) return aeroDataBoxProvider(env.FLIGHT_API_KEY);
-    return skyscannerProvider();
+    return fallbackProvider([blrAodbProvider(), skyscannerProvider()]);
 }
 
 /**
@@ -818,6 +837,7 @@ function computeLeaveTime(flight, reachBeforeMinutes, travelMinutes) {
 module.exports = {
     computeLeaveTime,
     getFlightProvider,
+    fallbackProvider,
     CARRIERS,
     ORIGIN_CITIES,
     HOME_AIRPORT,

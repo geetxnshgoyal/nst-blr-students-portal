@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createFlightSearch } = require('./flight-search');
-const { stubProvider, aeroDataBoxProvider, isValidFlightDate } = require('./flight-provider');
+const { stubProvider, aeroDataBoxProvider, blrAodbProvider, fallbackProvider, isValidFlightDate } = require('./flight-provider');
 const { recordBoard, scheduleLookup } = require('./flight-schedule');
 
 const now = Date.parse('2026-12-11T10:00:00+05:30');
@@ -90,6 +90,69 @@ test('flight dates reject impossible calendar dates', () => {
     assert.equal(isValidFlightDate('2026-02-31'), false);
     assert.equal(isValidFlightDate('2026-12-23'), true);
     assert.equal(isValidFlightDate('2027-01-08'), true);
+});
+
+test('a denied upstream falls back to another provider and has a retry cooldown', async () => {
+    let attempts = 0;
+    let current = now;
+    const denied = { name: 'denied', listBoard: async () => {
+        attempts += 1;
+        throw new Error('Skyscanner board failed (403)');
+    } };
+    const available = { name: 'airport', listBoard: async () => [{ number: '6E505' }] };
+    const provider = fallbackProvider([denied, available], { now: () => current, cooldownMs: 60000 });
+    assert.equal((await provider.listBoard('2026-12-11'))[0].number, '6E505');
+    await provider.listBoard('2026-12-11');
+    assert.equal(attempts, 1);
+    current += 60001;
+    await provider.listBoard('2026-12-11');
+    assert.equal(attempts, 2);
+});
+
+test('airport provider lists both complete boards for timetable learning', async () => {
+    const urls = [];
+    const provider = blrAodbProvider({ fetchImpl: async url => {
+        urls.push(url);
+        return { ok: true, json: async () => ({ data: [{
+            flightNumber: '6E505', scheduledDate: '202612110900',
+            originAirport: { code: 'DEL' }, destinationAirport: { code: 'DEL' }
+        }] }) };
+    } });
+    const arriving = await provider.listBoard('2026-12-11', 'Arrival');
+    const departing = await provider.listBoard('2026-12-11', 'Departure');
+    assert.equal(arriving[0].destination.code, 'BLR');
+    assert.equal(departing[0].origin.code, 'BLR');
+    assert.ok(Number.isFinite(arriving[0].scheduledArrival));
+    assert.ok(Number.isFinite(departing[0].scheduledDeparture));
+    assert.ok(urls[0].endsWith('/20261211/Arrival'));
+    assert.ok(urls[1].endsWith('/20261211/Departure'));
+});
+
+test('blocked providers plus a stale timetable report unavailability instead of empty search results', async () => {
+    const store = memoryStore();
+    await recordBoard(store, await stubProvider().searchArrivals('DEL', '2026-09-03'));
+    const provider = liveProvider();
+    provider.lookup = provider.listBoard = async () => { throw new Error('upstream denied'); };
+    const search = createFlightSearch(provider, store, { now: () => now });
+    await assert.rejects(search.search('DEL', '2026-12-23'), /upstream denied/);
+    await assert.rejects(search.lookup('6E505', '2026-12-23'), /upstream denied/);
+});
+
+test('a current-day upstream outage can use only freshly observed, clearly labelled estimates', async () => {
+    const store = memoryStore();
+    await recordBoard(store, await stubProvider().searchArrivals('DEL', '2026-12-11'), { now });
+    const provider = liveProvider();
+    provider.lookup = provider.listBoard = provider.searchArrivals = async () => { throw new Error('upstream denied'); };
+    const search = createFlightSearch(provider, store, { now: () => now });
+    const results = await search.search('DEL', '2026-12-11');
+    assert.ok(results.length);
+    assert.ok(results.every(flight => flight.estimated && flight.source === 'schedule'));
+    assert.equal((await search.lookup('6E505', '2026-12-11')).estimated, true);
+
+    const staleForToday = memoryStore();
+    await recordBoard(staleForToday, await stubProvider().searchArrivals('DEL', '2026-12-10'));
+    const unavailable = createFlightSearch(provider, staleForToday, { now: () => now });
+    await assert.rejects(unavailable.search('DEL', '2026-12-11'), /upstream denied/);
 });
 
 test('AeroDataBox supports departure search and selects the BLR departure leg on lookup', async () => {
