@@ -183,7 +183,9 @@ claim day → reserve student → send → reserve reminder → send
 
 A failed send is **recorded, not retried**, and shows up under `failed` in that day's `birthday_runs` document. A thrown error doesn't prove the mail wasn't delivered, so retrying risks a duplicate — the design chooses a possible miss over a possible double-send.
 
-Triggered by a GitHub Action making three staggered attempts around midnight (the early one sleeps until the exact minute, since GitHub's cron is best-effort) plus Vercel's own cron as a backstop. Both running is harmless: whichever arrives second finds the day already claimed.
+Triggered by the `birthday-midnight` Vercel Schedule, which on the Hobby plan starts between 00:00 and 00:15 IST. The older Vercel cron (any time in that hour) and the GitHub Action (often hours late) stay as backstops. Extra triggers are harmless: whichever arrives later finds the day already claimed.
+
+When several students share a birthday, the announcement has a WhatsApp button for each one with a saved number. `npm run test:birthday` checks this without sending anything; `scripts/test-birthday-scheduler.js` sends real emails.
 
 The in-process scheduler does **not** run a check on boot. It used to, which meant every `nodemon` restart and every Vercel cold start fired a full send. Set `BIRTHDAY_RUN_ON_START=1` if you deliberately want a catch-up.
 

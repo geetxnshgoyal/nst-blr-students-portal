@@ -16,6 +16,14 @@
       "dest": "server.js"
     }
   ],
+  "schedules": {
+    "birthday-midnight": {
+      "schedule": "0 0 * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/birthday",
+      "requestMethod": "GET"
+    }
+  },
   "crons": [
     {
       "path": "/api/cron/birthday",

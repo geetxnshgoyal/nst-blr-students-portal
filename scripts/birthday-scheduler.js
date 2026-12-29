@@ -214,29 +214,22 @@ async function sendClassmateBirthdayReminder(mailer, birthdayStudents, allStuden
 
     const isPlural = birthdayStudents.length > 1;
 
-    // Generate large body button if it is a single birthday
-    let mainWhatsappButtonHtml = '';
-    if (!isPlural) {
-        const student = birthdayStudents[0];
-        const rawMobile = student.mobile_number;
-        if (rawMobile) {
-            let cleaned = String(rawMobile).replace(/\D/g, '');
-            if (cleaned.length === 10) {
-                cleaned = '91' + cleaned;
-            }
-            if (cleaned) {
-                const text = encodeURIComponent("Happy Birthday, " + student.name + "!");
-                const waLink = `https://wa.me/${cleaned}?text=${text}`;
-                mainWhatsappButtonHtml = `
-                    <div style="margin-top:26px;">
-                        <a href="${waLink}" style="display:inline-block;background:#25D366;color:#ffffff;padding:15px 34px;border-radius:10px;font-weight:700;font-size:16px;text-decoration:none;">
-                            Wish them on WhatsApp
+    // One button per person, so a shared birthday still lets you message each of them.
+    const whatsappButtonsHtml = birthdayStudents.map(student => {
+        let cleaned = String(student.mobile_number || '').replace(/\D/g, '');
+        if (cleaned.length === 10) {
+            cleaned = '91' + cleaned;
+        }
+        if (!cleaned) return '';
+        const text = encodeURIComponent("Happy Birthday, " + student.name + "!");
+        return `
+                    <div style="margin-top:${isPlural ? 14 : 26}px;">
+                        <a href="https://wa.me/${cleaned}?text=${text}" style="display:inline-block;background:#25D366;color:#ffffff;padding:15px 34px;border-radius:10px;font-weight:700;font-size:16px;text-decoration:none;">
+                            Wish ${isPlural ? student.name : 'them'} on WhatsApp
                         </a>
                     </div>
                 `;
-            }
-        }
-    }
+    }).join('');
 
     const html = `
 <!DOCTYPE html>
@@ -261,7 +254,7 @@ async function sendClassmateBirthdayReminder(mailer, birthdayStudents, allStuden
             Take a second to say happy birthday. It costs nothing and it
             genuinely makes someone's day.
           </div>
-          ${mainWhatsappButtonHtml}
+          ${whatsappButtonsHtml}
         </td></tr>
 
         <tr><td style="background:#EDEFF3;padding:18px 32px;text-align:center;border-top:1px solid #E2E5EA;margin-top:20px;">
